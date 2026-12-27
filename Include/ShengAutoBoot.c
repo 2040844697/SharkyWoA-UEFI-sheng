@@ -1018,12 +1018,16 @@ ShengPollKey (OUT EFI_INPUT_KEY *Key)
 typedef enum {
   SharkyActionEfi      = 0,
   SharkyActionHyperOs  = 1,
-  SharkyActionFastboot = 2
+  SharkyActionFastboot = 2,
+  SharkyActionPowerOff = 3
 } SHARKY_ENTRY_ACTION;
 
 typedef struct {
   SHARKY_ENTRY_ACTION Action;
+  SHARKY_ICON_KIND    Icon;
+  SHARKY_ITEM_ROLE    Role;
   CHAR8               Label[SHARKY_MENU_LABEL_MAX];
+  CHAR8               Subtitle[SHARKY_MENU_SUB_MAX];
   EFI_HANDLE          FsHandle;
   UINT32              FsIndex;
   CHAR16              EfiPath[SHARKY_CFG_PATH_CAP];
@@ -1196,6 +1200,8 @@ ShengAddEfiEntry (
   SHARKY_MENU_ITEM *It = &Items[*Count];
   ZeroMem (It, sizeof (*It));
   It->Action   = SharkyActionEfi;
+  It->Icon     = SharkyInferIconFromLabel (Label);
+  It->Role     = SharkyRolePrimary;
   It->FsHandle = FsHandle;
   It->FsIndex  = FsIndex;
   SharkyCopyLabel (It->Label, sizeof (It->Label), Label);
@@ -1254,13 +1260,192 @@ ShengFindBestEfiInDir (IN EFI_FILE_PROTOCOL *Dir, OUT CHAR8 *OutFileName, IN UIN
   return (BestScore > 0U);
 }
 
-/* Full-screen GOP Sharky Boot Menu using dynamic Inter ASCII labels. */
+STATIC VOID
+ShengPowerOff (VOID)
+{
+  ShengClearScreenToBlack (NULL);
+  ShengClearDloadAndSdi ();
+  if (gRT != NULL && gRT->ResetSystem != NULL) {
+    gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+  }
+  for (;;) {
+    gBS->Stall (1000000);
+  }
+}
+
+STATIC UINT32
+ShengRoundRamSkuGb (IN UINT64 Bytes)
+{
+  UINT64 GiB = (Bytes + (1ULL << 29)) >> 30;
+  if (GiB <= 9ULL)  { return 8U; }
+  if (GiB <= 13ULL) { return 12U; }
+  if (GiB <= 18ULL) { return 16U; }
+  return 24U;
+}
+
+STATIC UINT32
+ShengRoundStorageSkuGb (IN UINT64 Bytes)
+{
+  UINT64 GiB = Bytes >> 30;
+  if (GiB <= 140ULL) { return 128U; }
+  if (GiB <= 280ULL) { return 256U; }
+  if (GiB <= 560ULL) { return 512U; }
+  return 1024U;
+}
+
+STATIC VOID
+ShengDetectHwQuick (OUT UINT32 *OutRamGb, OUT UINT32 *OutStorGb, OUT UINT32 *OutWinGib)
+{
+  *OutRamGb  = 8U;
+  *OutStorGb = 128U;
+  *OutWinGib = 0U;
+
+  /* 1. Sum physical DRAM from UEFI memory map */
+  UINTN MapSz = 0, MapKey = 0, DescSz = 0;
+  UINT32 DescVer = 0;
+  if (gBS->GetMemoryMap (&MapSz, NULL, &MapKey, &DescSz, &DescVer) == EFI_BUFFER_TOO_SMALL && MapSz > 0) {
+    MapSz += 4096;
+    EFI_MEMORY_DESCRIPTOR *Map = AllocatePool (MapSz);
+    if (Map != NULL) {
+      if (!EFI_ERROR (gBS->GetMemoryMap (&MapSz, Map, &MapKey, &DescSz, &DescVer)) && DescSz >= sizeof (EFI_MEMORY_DESCRIPTOR)) {
+        UINT64 TotalRam = 0ULL;
+        UINT8 *Ptr = (UINT8 *)Map;
+        UINT8 *End = Ptr + MapSz;
+        while (Ptr + DescSz <= End) {
+          EFI_MEMORY_DESCRIPTOR *D = (EFI_MEMORY_DESCRIPTOR *)Ptr;
+          if (D->Type == EfiConventionalMemory || D->Type == EfiBootServicesCode ||
+              D->Type == EfiBootServicesData   || D->Type == EfiLoaderCode ||
+              D->Type == EfiLoaderData         || D->Type == EfiRuntimeServicesCode ||
+              D->Type == EfiRuntimeServicesData || D->Type == EfiACPIReclaimMemory ||
+              D->Type == EfiACPIMemoryNVS) {
+            TotalRam += D->NumberOfPages * 4096ULL;
+          }
+          Ptr += DescSz;
+        }
+        if (TotalRam >= (4ULL << 30)) {
+          *OutRamGb = ShengRoundRamSkuGb (TotalRam);
+        }
+      }
+      FreePool (Map);
+    }
+  }
+
+  /* 2. Inspect LUN 0 raw 4K BlockIo for total UFS SKU + Windows partition (WIN11 or userdata) GiB */
+  UINTN HandleCount = 0;
+  EFI_HANDLE *Handles = NULL;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) &&
+      Handles != NULL) {
+    UINT8 *PrimHdr = AllocatePool (SHARKY_GPT_SECTOR_SIZE);
+    UINT8 *Entries = AllocatePool ((UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE);
+    if (PrimHdr != NULL && Entries != NULL) {
+      for (UINTN I = 0; I < HandleCount; I++) {
+        EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+            BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+            BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+            BlkIo->Media->LastBlock < 10000000ULL) {
+          continue;
+        }
+        UINT64 DiskBytes = (BlkIo->Media->LastBlock + 1ULL) * (UINT64)SHARKY_GPT_SECTOR_SIZE;
+        *OutStorGb = ShengRoundStorageSkuGb (DiskBytes);
+        if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+          break;
+        }
+        UINT32 Hsz = 0, Npe = 0;
+        UINT64 AltLba = 0, Pelba = 0;
+        if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+          break;
+        }
+        UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+        UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+        if (Pelba >= 2ULL && EntryBytes <= (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE &&
+            !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+          UINT64 Win11Bytes = 0ULL;
+          UINT64 UdBytes    = 0ULL;
+          for (UINT32 E = 0U; E < Npe; E++) {
+            const UINT8 *Ent = Entries + (UINTN)E * SHARKY_GPT_ENTRY_SIZE;
+            UINT64 FirstLba = SharkyReadLe64 (Ent + 32U);
+            UINT64 LastLba  = SharkyReadLe64 (Ent + 40U);
+            if (FirstLba == 0ULL || LastLba < FirstLba) { continue; }
+            CHAR8 NameA[40];
+            UINT32 k = 0U;
+            for (; k < 36U; k++) {
+              UINT16 Ch = (UINT16)Ent[56U + k * 2U] | ((UINT16)Ent[56U + k * 2U + 1U] << 8);
+              if (Ch == 0U) { break; }
+              NameA[k] = (Ch >= 0x20U && Ch <= 0x7EU) ? (CHAR8)Ch : '?';
+            }
+            NameA[k] = '\0';
+            UINT64 SzB = (LastLba - FirstLba + 1ULL) * (UINT64)SHARKY_GPT_SECTOR_SIZE;
+            if (SharkyStrCaseEq (NameA, "WIN11") || SharkyStrCaseEq (NameA, "Windows")) {
+              Win11Bytes = SzB;
+            } else if (SharkyStrCaseEq (NameA, "userdata")) {
+              UdBytes = SzB;
+            }
+          }
+          UINT64 Target = (Win11Bytes > 0ULL) ? Win11Bytes : UdBytes;
+          if (Target > 0ULL) {
+            *OutWinGib = (UINT32)((Target + (1ULL << 29)) >> 30);
+          }
+        }
+        break;
+      }
+    }
+    if (PrimHdr != NULL) { FreePool (PrimHdr); }
+    if (Entries != NULL) { FreePool (Entries); }
+    FreePool (Handles);
+  }
+}
+
+STATIC VOID
+ShengFormatClockText (OUT CHAR8 *Buf, IN UINTN Cap)
+{
+  if (Buf == NULL || Cap < 8) { return; }
+  Buf[0] = '\0';
+  if (gRT == NULL || gRT->GetTime == NULL) { return; }
+  EFI_TIME Now;
+  ZeroMem (&Now, sizeof (Now));
+  if (!EFI_ERROR (gRT->GetTime (&Now, NULL)) &&
+      Now.Year >= 2024 && Now.Year <= 2099 &&
+      Now.Hour < 24 && Now.Minute < 60) {
+    AsciiSPrint (Buf, Cap, "%02u:%02u", (UINT32)Now.Hour, (UINT32)Now.Minute);
+  }
+}
+
+STATIC VOID
+ShengFormatStatusText (
+  IN  BOOLEAN      LangEn,
+  IN  BOOLEAN      Countdown,
+  IN  UINT32       RemSec,
+  IN  CONST CHAR8 *Label,
+  OUT CHAR8       *Buf,
+  IN  UINTN        Cap
+  )
+{
+  if (Buf == NULL || Cap == 0) { return; }
+  if (Countdown) {
+    if (LangEn) {
+      AsciiSPrint (Buf, Cap, "%u sec until %a | Press any key", RemSec, Label);
+    } else {
+      AsciiSPrint (Buf, Cap, "%u 秒后自动启动 %a | 按任意键取消", RemSec, Label);
+    }
+  } else {
+    if (LangEn) {
+      AsciiSPrint (Buf, Cap, "Countdown paused  ·  Press Power/Enter for %a", Label);
+    } else {
+      AsciiSPrint (Buf, Cap, "倒计时已暂停  ·  按电源/回车进入 %a", Label);
+    }
+  }
+}
+
+/* Full-screen GOP Starlight Astral Glass Boot Menu. */
 STATIC UINT32
 ShengShowDynamicBootMenu (
   IN CONST SHARKY_MENU_ITEM *Items,
   IN UINT32                  ItemCount,
   IN UINT32                  DefaultIndex,
-  IN UINT32                  TimeoutSec,
+  IN CONST SHARKY_BOOT_CFG  *Cfg,
+  IN UINT32                  RamGb,
+  IN UINT32                  StorGb,
   IN BOOLEAN                 AutoBootImmediate
   )
 {
@@ -1277,9 +1462,43 @@ ShengShowDynamicBootMenu (
     return DefaultIndex;
   }
 
-  CONST CHAR8 *LabelPtrs[SHARKY_MENU_MAX_ITEMS];
-  for (UINT32 I = 0U; I < ItemCount && I < SHARKY_MENU_MAX_ITEMS; I++) {
-    LabelPtrs[I] = Items[I].Label;
+  BOOLEAN LangEn = (Cfg != NULL && Cfg->LangEn != 0U) ? TRUE : FALSE;
+  UINT32  TimeoutSec = (Cfg != NULL) ? Cfg->TimeoutSec : 5U;
+
+  SHARKY_MENU_SPEC   *SpecPtr   = AllocateZeroPool (sizeof (SHARKY_MENU_SPEC));
+  SHARKY_MENU_LAYOUT *LayoutPtr = AllocateZeroPool (sizeof (SHARKY_MENU_LAYOUT));
+  if (SpecPtr == NULL || LayoutPtr == NULL) {
+    if (SpecPtr != NULL)   { FreePool (SpecPtr); }
+    if (LayoutPtr != NULL) { FreePool (LayoutPtr); }
+    ShengClearScreenToBlack (Gop);
+    return DefaultIndex;
+  }
+
+  SharkyInitMenuSpec (SpecPtr, LangEn ? 1U : 0U);
+  ShengFormatClockText (SpecPtr->ClockText, sizeof (SpecPtr->ClockText));
+  if (Cfg != NULL && Cfg->Title[0] != '\0') {
+    SharkyCopyUtf8 (SpecPtr->Title, sizeof (SpecPtr->Title), Cfg->Title);
+  }
+  if (StorGb >= 1024U) {
+    if (LangEn) {
+      AsciiSPrint (SpecPtr->HwInfo, sizeof (SpecPtr->HwInfo), "%u GB RAM  ·  1 TB Storage  ·  SM8550", RamGb);
+    } else {
+      AsciiSPrint (SpecPtr->HwInfo, sizeof (SpecPtr->HwInfo), "%u GB 内存  ·  1 TB 存储  ·  SM8550", RamGb);
+    }
+  } else {
+    if (LangEn) {
+      AsciiSPrint (SpecPtr->HwInfo, sizeof (SpecPtr->HwInfo), "%u GB RAM  ·  %u GB Storage  ·  SM8550", RamGb, StorGb);
+    } else {
+      AsciiSPrint (SpecPtr->HwInfo, sizeof (SpecPtr->HwInfo), "%u GB 内存  ·  %u GB 存储  ·  SM8550", RamGb, StorGb);
+    }
+  }
+
+  SpecPtr->ItemCount = (ItemCount > SHARKY_MENU_MAX_ITEMS) ? SHARKY_MENU_MAX_ITEMS : ItemCount;
+  for (UINT32 I = 0U; I < SpecPtr->ItemCount; I++) {
+    SharkyCopyUtf8 (SpecPtr->Items[I].Label, sizeof (SpecPtr->Items[I].Label), Items[I].Label);
+    SharkyCopyUtf8 (SpecPtr->Items[I].Subtitle, sizeof (SpecPtr->Items[I].Subtitle), Items[I].Subtitle);
+    SpecPtr->Items[I].Icon = Items[I].Icon;
+    SpecPtr->Items[I].Role = Items[I].Role;
   }
 
   if (gST != NULL && gST->ConOut != NULL) {
@@ -1332,7 +1551,6 @@ ShengShowDynamicBootMenu (
 
     if (DirectOk) {
       DirectPixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
-      /* Prefer an off-screen RAM shadow buffer so redraws never tear/flicker on live scanout VRAM. */
       BltBuf    = AllocatePool ((UINTN)Height * (UINTN)Stride * sizeof (UINT32));
       Fb.Pixels = (BltBuf != NULL) ? BltBuf : DirectPixels;
       Fb.Width  = Width;
@@ -1358,11 +1576,13 @@ ShengShowDynamicBootMenu (
   BOOLEAN Countdown = (TimeoutSec > 0U);
   UINT32  ElapsedSlices = 0U;
   UINT32  TotalSlices = TimeoutSec * 20U; /* 50ms per slice */
-  SHARKY_MENU_LAYOUT Layout;
-  ZeroMem (&Layout, sizeof (Layout));
+  UINT32  LastRemSec = TimeoutSec;
+  CHAR8   StatusBuf[SHARKY_MENU_TEXT_MAX];
+  UINT32  StatusCol = Countdown ? SHARKY_COL_STATUS_TX : SHARKY_COL_STATUS_MUTED;
+  ShengFormatStatusText (LangEn, Countdown, LastRemSec, Items[Selected].Label, StatusBuf, sizeof (StatusBuf));
 
   if (UseGop) {
-    SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);
+    SharkyMenuRenderRich (&Fb, SpecPtr, Selected, DefaultIndex, Countdown ? 1000U : 0U, StatusBuf, StatusCol, LayoutPtr);
     ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, NULL);
   } else if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->ClearScreen (gST->ConOut);
@@ -1380,20 +1600,23 @@ ShengShowDynamicBootMenu (
         Countdown  = FALSE;
         NeedRedraw = TRUE;
       }
-      if (Key.ScanCode == SCAN_UP) {
+      if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_LEFT) {
         Selected   = (Selected == 0U) ? (ItemCount - 1U) : (Selected - 1U);
         NeedRedraw = TRUE;
-      } else if (Key.ScanCode == SCAN_DOWN) {
+      } else if (Key.ScanCode == SCAN_DOWN || Key.ScanCode == SCAN_RIGHT) {
         Selected   = (Selected + 1U) % ItemCount;
         NeedRedraw = TRUE;
-      } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n') {
+      } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n' || Key.UnicodeChar == L' ') {
         goto chosen;
       }
 
       if (NeedRedraw) {
+        StatusCol = SHARKY_COL_STATUS_MUTED;
+        ShengFormatStatusText (LangEn, FALSE, 0U, Items[Selected].Label, StatusBuf, sizeof (StatusBuf));
         if (UseGop) {
-          SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);
-          ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, &Layout.CardsBounds);
+          SHARKY_RECT Dirty;
+          SharkyMenuRenderInteractive (&Fb, LayoutPtr, Selected, DefaultIndex, 0U, StatusBuf, StatusCol, &Dirty);
+          ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, &Dirty);
         } else if (gST != NULL && gST->ConOut != NULL) {
           gST->ConOut->ClearScreen (gST->ConOut);
           Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
@@ -1413,14 +1636,21 @@ ShengShowDynamicBootMenu (
       }
       if (UseGop && ((ElapsedSlices & 1U) == 0U)) {
         UINT32 ProgPermille = ((TotalSlices - ElapsedSlices) * 1000U) / TotalSlices;
-        SHARKY_RECT HairDirty;
-        SharkyMenuUpdateHairline (&Fb, &Layout, Selected, ProgPermille, &HairDirty);
-        ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, &HairDirty);
+        UINT32 RemSec = ((TotalSlices - ElapsedSlices) + 19U) / 20U;
+        if (RemSec != LastRemSec) {
+          LastRemSec = RemSec;
+          ShengFormatStatusText (LangEn, TRUE, RemSec, Items[Selected].Label, StatusBuf, sizeof (StatusBuf));
+        }
+        SHARKY_RECT RingDirty;
+        SharkyMenuUpdateCountdown (&Fb, LayoutPtr, ProgPermille, StatusBuf, SHARKY_COL_STATUS_TX, &RingDirty);
+        ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, &RingDirty);
       }
     }
   }
 
 chosen:
+  FreePool (LayoutPtr);
+  FreePool (SpecPtr);
   if (BltBuf != NULL) {
     FreePool (BltBuf);
     BltBuf = NULL;
@@ -1512,17 +1742,20 @@ ShengTryBootFromAllFs (VOID)
   SHARKY_BOOT_CFG Cfg;
   SharkyInitBootCfg (&Cfg);
 
+  UINT32 RamGb = 8U, StorGb = 128U, WinGib = 0U;
+  ShengDetectHwQuick (&RamGb, &StorGb, &WinGib);
+
   SHARKY_NVRAM_HINT NvHints[16];
   UINT32 NvHintCount = ShengLoadNvramBootHints (NvHints, 16U);
 
   SHARKY_MENU_ITEM Items[SHARKY_MENU_MAX_ITEMS];
   UINT32 ItemCount = 0U;
-  /* Reserve 2 slots at the end for HyperOS/Android + Fastboot if present */
+  /* Reserve slots at the end for optional HyperOS + Utility capsule (Fastboot, Power Off) */
   SHARKY_SWITCH_DECISION AndroidDec = SharkySwitchNoAction;
   UINT32 AndroidOsVer = 0U;
   ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer);
   BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
-  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 2U : 1U);
+  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 3U : 2U);
 
   BOOLEAN HasWin11 = FALSE;
   BOOLEAN HasWinPe = FALSE;
@@ -1627,11 +1860,27 @@ ShengTryBootFromAllFs (VOID)
             } else {
               UINTN BcdSz = ShengReadSmallFile (Root, L"\\EFI\\Microsoft\\Boot\\BCD", Scratch, 65536);
               if (BcdSz == 0 || !SharkyExtractBcdWindowsLabel (Scratch, BcdSz, WinLbl, sizeof (WinLbl))) {
-                SharkyStrCopy (WinLbl, sizeof (WinLbl), "Windows");
+                SharkyStrCopy (WinLbl, sizeof (WinLbl), "Windows 11");
               }
             }
           }
+          UINT32 BeforeCount = ItemCount;
           ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, Handles[I], (UINT32)I, WinLbl, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+          if (ItemCount > BeforeCount) {
+            SHARKY_MENU_ITEM *WIt = &Items[ItemCount - 1U];
+            WIt->Icon = SharkyIconWindows;
+            WIt->Role = SharkyRolePrimary;
+            if (WinGib > 0U) {
+              if (Cfg.LangEn) {
+                AsciiSPrint (WIt->Subtitle, sizeof (WIt->Subtitle), "ARM64 Desktop · %u GB NTFS", WinGib);
+              } else {
+                AsciiSPrint (WIt->Subtitle, sizeof (WIt->Subtitle), "ARM64 桌面系统 · %u GB NTFS", WinGib);
+              }
+            } else {
+              SharkyCopyUtf8 (WIt->Subtitle, sizeof (WIt->Subtitle),
+                Cfg.LangEn ? "ARM64 Desktop" : "ARM64 桌面系统");
+            }
+          }
         }
 
         if (!HasWinPe && ShengFileExistsOnRoot (Root, L"\\EFI\\Boot\\bootaa64.efi")) {
@@ -1723,19 +1972,41 @@ ShengTryBootFromAllFs (VOID)
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
     ZeroMem (It, sizeof (*It));
     It->Action = SharkyActionHyperOs;
+    It->Icon   = SharkyIconHyperOs;
+    It->Role   = SharkyRolePrimary;
     if (Cfg.AndroidLabel[0] != '\0') {
       SharkyCopyLabel (It->Label, sizeof (It->Label), Cfg.AndroidLabel);
-    } else if (!SharkyFormatAndroidOsVersion (AndroidOsVer, It->Label, sizeof (It->Label))) {
-      SharkyCopyLabel (It->Label, sizeof (It->Label), "HyperOS");
+    } else if (Cfg.LangEn) {
+      if (!SharkyFormatAndroidOsVersion (AndroidOsVer, It->Label, sizeof (It->Label))) {
+        SharkyCopyLabel (It->Label, sizeof (It->Label), "HyperOS");
+      }
+    } else {
+      SharkyCopyLabel (It->Label, sizeof (It->Label), "小米澎湃 OS");
     }
+    SharkyCopyUtf8 (It->Subtitle, sizeof (It->Subtitle),
+      Cfg.LangEn ? "Xiaomi Tablet OS" : "原厂平板系统");
   }
 
-  /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") */
+  /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") + Power Off inside utility capsule */
   if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
     ZeroMem (It, sizeof (*It));
     It->Action = SharkyActionFastboot;
-    SharkyCopyLabel (It->Label, sizeof (It->Label), (Cfg.FastbootLabel[0] != '\0') ? Cfg.FastbootLabel : "Fastboot");
+    It->Icon   = SharkyIconFastboot;
+    It->Role   = SharkyRoleUtility;
+    if (Cfg.FastbootLabel[0] != '\0') {
+      SharkyCopyLabel (It->Label, sizeof (It->Label), Cfg.FastbootLabel);
+    } else {
+      SharkyCopyLabel (It->Label, sizeof (It->Label), Cfg.LangEn ? "Fastboot" : "Fastboot 线刷");
+    }
+  }
+  if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionPowerOff;
+    It->Icon   = SharkyIconPower;
+    It->Role   = SharkyRoleUtility;
+    SharkyCopyLabel (It->Label, sizeof (It->Label), Cfg.LangEn ? "Power Off" : "关机");
   }
 
   /* Resolve optional default= selection from \sharky-boot.cfg */
@@ -1751,9 +2022,14 @@ ShengTryBootFromAllFs (VOID)
 
   /* Preserve unattended WinPE staging fast-path when ONLY WinPE is staged (no Win11/Linux) */
   BOOLEAN AutoWinPeFast = (!HasWin11 && HasWinPe && !HasOtherEfi && ItemCount > 0 && Items[0].Action == SharkyActionEfi);
-  UINT32 ChosenIdx = ShengShowDynamicBootMenu (Items, ItemCount, DefaultIdx, Cfg.TimeoutSec, AutoWinPeFast);
+  UINT32 ChosenIdx = ShengShowDynamicBootMenu (Items, ItemCount, DefaultIdx, &Cfg, RamGb, StorGb, AutoWinPeFast);
   SHARKY_MENU_ITEM *Chosen = &Items[ChosenIdx];
 
+  if (Chosen->Action == SharkyActionPowerOff) {
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengPowerOff ();
+    return;
+  }
   if (Chosen->Action == SharkyActionHyperOs) {
     if (Handles != NULL) { FreePool (Handles); }
     ShengBootHyperOs ();

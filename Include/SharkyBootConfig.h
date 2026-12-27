@@ -46,6 +46,8 @@ typedef struct {
 typedef struct {
   sharky_u32              TimeoutSec;      /* Default 5; 0 = no auto-boot timeout */
   sharky_u32              HasTimeout;
+  sharky_u32              LangEn;          /* 0 = zh-CN (default), 1 = en-US */
+  char                    Title[SHARKY_CFG_LABEL_CAP];
   char                    DefaultMatch[SHARKY_CFG_LABEL_CAP];
   char                    WindowsLabel[SHARKY_CFG_LABEL_CAP];
   char                    AndroidLabel[SHARKY_CFG_LABEL_CAP];
@@ -341,6 +343,8 @@ SharkyInitBootCfg (SHARKY_BOOT_CFG *Cfg)
   if (Cfg == NULL) { return; }
   Cfg->TimeoutSec = 5u;
   Cfg->HasTimeout = 0u;
+  Cfg->LangEn = 0u;
+  Cfg->Title[0] = '\0';
   Cfg->DefaultMatch[0] = '\0';
   Cfg->WindowsLabel[0] = '\0';
   Cfg->AndroidLabel[0] = '\0';
@@ -389,6 +393,11 @@ SharkyParseBootCfg (const char *Data, sharky_usize Len, SHARKY_BOOT_CFG *Cfg)
         Cfg->TimeoutSec = Sec;
         Cfg->HasTimeout = 1u;
       }
+    } else if (SharkyStrCaseEq (Key, "lang")) {
+      if (SharkyStrCaseContains (Val, "en")) { Cfg->LangEn = 1u; }
+      else if (SharkyStrCaseContains (Val, "zh") || SharkyStrCaseContains (Val, "cn")) { Cfg->LangEn = 0u; }
+    } else if (SharkyStrCaseEq (Key, "title")) {
+      SharkyStrCopy (Cfg->Title, sizeof (Cfg->Title), Val);
     } else if (SharkyStrCaseEq (Key, "default")) {
       SharkyStrCopy (Cfg->DefaultMatch, sizeof (Cfg->DefaultMatch), Val);
     } else if (SharkyStrCaseEq (Key, "windows_label")) {

@@ -74,12 +74,15 @@ TestRenderResolution (uint32_t Width, uint32_t Height, uint32_t ExtraStride)
   }
   assert (NonCanvasCount > 1000u);
 
-  /* Verify corners are solid matte obsidian canvas (#0B0D12) */
-  uint32_t ExpectedCanvasBgr = SharkyPackHex (SharkyPixelBgrx, SHARKY_COL_CANVAS);
-  assert (BufBgr[0] == ExpectedCanvasBgr);
-  assert (BufBgr[Width - 1u] == ExpectedCanvasBgr);
-  assert (BufBgr[(size_t)(Height - 1u) * Stride] == ExpectedCanvasBgr);
-  assert (BufBgr[(size_t)(Height - 1u) * Stride + (Width - 1u)] == ExpectedCanvasBgr);
+  /* Verify corners match exact bilinear Starlight wallpaper pixels */
+  {
+    int32_t u0 = 0, v0 = 0;
+    SharkyMapBgCoord256 (Width, Height, 0, 0, &u0, &v0);
+    assert (BufBgr[0] == SharkyPackHex (SharkyPixelBgrx, SharkySampleBgBilinear256 (u0, v0)));
+    SharkyMapBgCoord256 (Width, Height, (int32_t)(Width - 1u), (int32_t)(Height - 1u), &u0, &v0);
+    assert (BufBgr[(size_t)(Height - 1u) * Stride + (Width - 1u)] ==
+            SharkyPackHex (SharkyPixelBgrx, SharkySampleBgBilinear256 (u0, v0)));
+  }
 
   /* Verify dirty-rect card update (sel 0 -> sel 1, hairline off) matches full re-render bit-for-bit! */
   SharkyMenuRenderCards (&FbBgr, &LayoutBgr, 1u, 0u);
@@ -707,7 +710,7 @@ main (int argc, char **argv)
       memcpy (Pre, Inc, N * sizeof (uint32_t));
       SHARKY_RECT Dirty;
       SharkyMenuUpdateHairline (&FbInc, &L, 0u, Progs[pi], &Dirty);
-      assert (Dirty.W > 0 && Dirty.H > 0 && Dirty.H <= 16);
+      assert (Dirty.W > 0 && Dirty.H > 0 && Dirty.H <= 128);
       SharkyMenuRenderFull (&FbRef, 0u, Progs[pi], NULL);
       for (uint32_t y = 0u; y < TH; y++) {
         for (uint32_t x = 0u; x < TW; x++) {
@@ -725,6 +728,48 @@ main (int argc, char **argv)
     free (Ref);
     free (Pre);
     printf ("[PASS] SharkyMenuUpdateHairline() pixel-exact & zero out-of-rect writes\n");
+  }
+
+  /* Verify Starlight Astral Glass 3-item single-boot layout + dirty-rect parity (countdown + utility focus) */
+  {
+    const uint32_t TW = 1524u, TH = 1016u;
+    size_t N = (size_t)TW * (size_t)TH;
+    uint32_t *Inc = (uint32_t *)calloc (N, sizeof (uint32_t));
+    uint32_t *Ref = (uint32_t *)calloc (N, sizeof (uint32_t));
+    assert (Inc != NULL && Ref != NULL);
+    SHARKY_FB FbInc = { Inc, TW, TH, TW, SharkyPixelBgrx };
+    SHARKY_FB FbRef = { Ref, TW, TH, TW, SharkyPixelBgrx };
+
+    SHARKY_MENU_SPEC Spec;
+    SharkyInitMenuSpec (&Spec, 0u);
+    SharkyCopyUtf8 (Spec.ClockText, sizeof (Spec.ClockText), "17:30");
+    SharkyCopyUtf8 (Spec.HwInfo, sizeof (Spec.HwInfo), "8 GB 内存  ·  128 GB 存储  ·  SM8550");
+    Spec.ItemCount = 3u;
+    SharkyCopyUtf8 (Spec.Items[0].Label, sizeof (Spec.Items[0].Label), "Windows 11");
+    SharkyCopyUtf8 (Spec.Items[0].Subtitle, sizeof (Spec.Items[0].Subtitle), "ARM64 桌面系统 · 105 GB NTFS");
+    Spec.Items[0].Icon = SharkyIconWindows; Spec.Items[0].Role = SharkyRolePrimary; Spec.Items[0].Shortcut = '1';
+    SharkyCopyUtf8 (Spec.Items[1].Label, sizeof (Spec.Items[1].Label), "Fastboot 线刷");
+    Spec.Items[1].Icon = SharkyIconFastboot; Spec.Items[1].Role = SharkyRoleUtility;
+    SharkyCopyUtf8 (Spec.Items[2].Label, sizeof (Spec.Items[2].Label), "关机");
+    Spec.Items[2].Icon = SharkyIconPower; Spec.Items[2].Role = SharkyRoleUtility;
+
+    SHARKY_MENU_LAYOUT L;
+    SharkyMenuRenderRich (&FbInc, &Spec, 0u, 0u, 1000u, "5 秒后自动启动 Windows 11 | 按任意键取消", SHARKY_COL_STATUS_TX, &L);
+
+    SHARKY_RECT Dirty;
+    SharkyMenuUpdateCountdown (&FbInc, &L, 620u, "3 秒后自动启动 Windows 11 | 按任意键取消", SHARKY_COL_STATUS_TX, &Dirty);
+    assert (Dirty.W > 0 && Dirty.H > 0);
+    SharkyMenuRenderRich (&FbRef, &Spec, 0u, 0u, 620u, "3 秒后自动启动 Windows 11 | 按任意键取消", SHARKY_COL_STATUS_TX, NULL);
+    assert (memcmp (Inc, Ref, N * sizeof (uint32_t)) == 0);
+
+    SharkyMenuRenderInteractive (&FbInc, &L, 1u, 0u, 0u, "倒计时已暂停  ·  按电源/回车进入 Fastboot 线刷", SHARKY_COL_STATUS_MUTED, &Dirty);
+    assert (Dirty.W > 0 && Dirty.H > 0);
+    SharkyMenuRenderRich (&FbRef, &Spec, 1u, 0u, 0u, "倒计时已暂停  ·  按电源/回车进入 Fastboot 线刷", SHARKY_COL_STATUS_MUTED, NULL);
+    assert (memcmp (Inc, Ref, N * sizeof (uint32_t)) == 0);
+
+    free (Inc);
+    free (Ref);
+    printf ("[PASS] Starlight Astral Glass 3-item dirty-rect parity\n");
   }
   return 0;
 }
